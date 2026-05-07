@@ -4,9 +4,10 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FastMCP } from 'fastmcp';
 import { z } from 'zod';
-import { TmuxHeadlessMcAdapter } from './runtime/tmux-headlessmc.js';
 import { createScreenshotResult, createTextResult } from './mcp/results.js';
 import { createBatchResult } from './mcp/batch.js';
+import { createMinecraftClientRuntime } from './runtime/factory.js';
+import type { RuntimeKind } from './runtime/types.js';
 
 type SessionData = {
   headers: Record<string, string | string[] | undefined>;
@@ -24,7 +25,9 @@ const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const config = loadConfig();
 const app = server.getApp();
 
-const runtime = new TmuxHeadlessMcAdapter({
+// runtime の具体実装選択は factory に閉じ込める。
+const runtime = createMinecraftClientRuntime({
+  runtimeKind: config.runtimeKind,
   sessionName: config.sessionName,
   launcherCommand: config.launcherCommand,
   workdir: config.workdir,
@@ -179,6 +182,7 @@ await server.start({
 function loadConfig(): {
   host: string;
   port: number;
+  runtimeKind: RuntimeKind;
   sessionName: string;
   launcherCommand: string;
   workdir: string;
@@ -195,6 +199,8 @@ function loadConfig(): {
   return {
     host,
     port,
+    // 既存利用者への影響を避けるため既定値は tmux にする。
+    runtimeKind: parseRuntimeKind(process.env.HMC_RUNTIME),
     sessionName: requireEnv('HMC_TMUX_SESSION'),
     launcherCommand: expandAppDir(requireEnv('HMC_LAUNCHER_COMMAND'), appDir),
     workdir: requireEnv('HMC_WORKDIR'),
@@ -216,6 +222,19 @@ function expandAppDir(value: string, currentAppDir: string): string {
   return value
     .replaceAll('$APPDIR', currentAppDir)
     .replaceAll('${APPDIR}', currentAppDir);
+}
+
+function parseRuntimeKind(value: string | undefined): RuntimeKind {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized || normalized === 'tmux') {
+    return 'tmux';
+  }
+
+  if (normalized === 'docker') {
+    return 'docker';
+  }
+
+  throw new Error(`HMC_RUNTIME must be either "tmux" or "docker", got: ${value}`);
 }
 
 function buildScreenshotUrl(

@@ -1,3 +1,16 @@
+// 将来的に tmux / docker など複数の実行基盤を切り替えるための識別子。
+export type RuntimeKind = 'tmux' | 'docker';
+
+// 上位の設定層から runtime factory へ渡す共通オプション。
+export type MinecraftClientRuntimeOptions = {
+  runtimeKind: RuntimeKind;
+  sessionName: string;
+  launcherCommand: string;
+  workdir: string;
+  screenshotsDir: string;
+  version: string;
+};
+
 export type ScreenshotResult = {
   screenshotPath: string;
   screenshotBase64: string;

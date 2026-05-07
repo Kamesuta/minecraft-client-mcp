@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { BatchOperation, BatchResult, MinecraftClientRuntime, RuntimeResult, ScreenshotResult } from './types.js';
+import type { RuntimeTransport } from './transport/types.js';
+import { TmuxRuntimeTransport } from './transport/tmux.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -92,7 +94,13 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
   private markerSequence = 0;
   private operationChain: Promise<void> = Promise.resolve();
 
-  constructor(private readonly options: Options) {}
+  constructor(
+    private readonly options: Options,
+    // 既定値は tmux 実装。
+    // ただし constructor 経由で差し替えられる形にしておくことで、
+    // このクラス内の HeadlessMC ロジックを docker 側でも使い回しやすくする。
+    private readonly transport: RuntimeTransport = new TmuxRuntimeTransport(),
+  ) {}
 
   async launch(): Promise<RuntimeResult> {
     return this.withRuntimeLock(async () => {
@@ -112,23 +120,15 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
       await this.ensureBundledJavaExecutablePermissions();
       const cmd = this.buildLauncherCommand(`launch ${version}`);
       const launchDiagnosticsBefore = await this.loadLaunchDiagnostics('');
-      const tmuxLaunchEnv = { ...process.env };
-      delete tmuxLaunchEnv.TMUX;
-      delete tmuxLaunchEnv.TMUX_PANE;
       try {
-        await execFileAsync('tmux', [
-          'new-session',
-          '-d',
-          '-s',
-          this.options.sessionName,
-          '-c',
-          this.options.workdir,
-        ], {
-          env: tmuxLaunchEnv,
+        // セッションの生成とコマンド投入は transport に任せる。
+        // ここでは起動シーケンスの制御だけを担当する。
+        await this.transport.startSession({
+          sessionName: this.options.sessionName,
+          workdir: this.options.workdir,
         });
         await sleep(100);
-        await execFileAsync('tmux', ['send-keys', '-l', '-t', `${this.options.sessionName}:0`, cmd]);
-        await execFileAsync('tmux', ['send-keys', '-t', `${this.options.sessionName}:0`, 'C-m']);
+        await this.transport.sendCommand(this.options.sessionName, cmd);
         await sleep(100);
         const launchLogLine = await this.waitForLaunchResult(version, cmd, launchDiagnosticsBefore);
         return {
@@ -216,7 +216,7 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
         };
       }
 
-      await execFileAsync('tmux', ['kill-session', '-t', this.options.sessionName]);
+      await this.transport.terminateSession(this.options.sessionName);
       const forced = await this.waitForSessionExit(QUIT_TIMEOUT_MS);
       if (!forced) {
         throw new Error(`Timed out waiting for tmux session ${this.options.sessionName} to terminate.`);
@@ -235,11 +235,7 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
 
   async logs(lines = 30): Promise<RuntimeResult> {
     await this.requireActiveSession();
-    const args = ['capture-pane', '-t', `${this.options.sessionName}:0`, '-p'];
-    if (lines > 0) {
-      args.push('-S', `-${lines}`);
-    }
-    const { stdout } = await execFileAsync('tmux', args);
+    const stdout = await this.transport.captureOutput(this.options.sessionName, { lines });
     return {
       message: stdout.trimEnd() || '(no output)',
       meta: { sessionName: this.options.sessionName, lines },
@@ -351,8 +347,7 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
   }
 
   private async sendConsoleCommand(command: string): Promise<void> {
-    await execFileAsync('tmux', ['send-keys', '-l', '-t', `${this.options.sessionName}:0`, command]);
-    await execFileAsync('tmux', ['send-keys', '-t', `${this.options.sessionName}:0`, 'C-m']);
+    await this.transport.sendCommand(this.options.sessionName, command);
   }
 
   private async executeMinecraftCommand(command: string): Promise<RuntimeResult> {
@@ -404,21 +399,14 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
   }
 
   private async capturePane(lines: number): Promise<string> {
-    const args = ['capture-pane', '-J', '-t', `${this.options.sessionName}:0`, '-p'];
-    if (lines > 0) {
-      args.push('-S', `-${lines}`);
-    }
-    const { stdout } = await execFileAsync('tmux', args);
-    return stdout;
+    return this.transport.captureOutput(this.options.sessionName, {
+      lines,
+      joinWrappedLines: true,
+    });
   }
 
   private async hasSession(): Promise<boolean> {
-    try {
-      await execFileAsync('tmux', ['has-session', '-t', this.options.sessionName]);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.transport.hasSession(this.options.sessionName);
   }
 
   private async requireActiveSession(): Promise<void> {
@@ -646,7 +634,7 @@ export class TmuxHeadlessMcAdapter implements MinecraftClientRuntime {
     }
 
     try {
-      await execFileAsync('tmux', ['kill-session', '-t', this.options.sessionName]);
+      await this.transport.terminateSession(this.options.sessionName);
     } catch (error) {
       if (await this.hasSession()) {
         throw error;
